@@ -1,0 +1,1 @@
+python termux_traffic_sim.py --serial /dev/ttyUSB0 --baud 9600

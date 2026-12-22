@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""
+termux_traffic_sim.py
+Simulates 4-road intersection traffic density, ultrasonic obstructions,
+simulated mobile reports (PHONE01, PHONE02, PHONE03), and priority alerts
+in Termux.
+"""
+
+import argparse
+import os
+import random
+import sys
+import time
+
+STATES = {
+    0: ("NORMAL", "LED OFF | BUZZER OFF"),
+    1: ("TRAFFIC_EVENT", "LED BLINK | BUZZER OFF"),
+    2: ("CONGESTION", "LED BLINK | SHORT BEEPS"),
+    3: ("OBSTRUCTION", "LED STEADY | INTERMITTENT BEEP"),
+    4: ("EMERGENCY", "LED FAST BLINK | CONTINUOUS BUZZER"),
+}
+
+
+def classify_density(count: int) -> str:
+    if count <= 2:
+        return "LOW"
+    if count <= 5:
+        return "MEDIUM"
+    return "HIGH"
+
+
+def resolve_priority(counts, obs_active, event_code):
+    high_roads = [i + 1 for i, c in enumerate(counts) if c >= 6]
+    if event_code == "PHONE03":
+        return 4, "Emergency vehicle reported (PHONE03)"
+    if obs_active or event_code == "PHONE02":
+        reason = "Obstruction reported (PHONE02)" if event_code == "PHONE02" else "Ultrasonic obstruction detected"
+        return 3, reason
+    if high_roads:
+        return 2, f"High density on Road(s): {', '.join(map(str, high_roads))}"
+    if event_code == "PHONE01":
+        return 1, "Traffic event reported (PHONE01)"
+    return 0, "All roads within normal thresholds"
+
+
+def clear_screen():
+    os.system("clear" if os.name != "nt" else "cls")
+
+
+def send_serial_event(ser, cmd: str):
+    if ser is not None:
+        try:
+            ser.write(f"{cmd}\n".encode("utf-8"))
+        except Exception as exc:
+            print(f"[Serial warn] {exc}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Termux Smart Traffic Simulator")
+    parser.add_argument("--interval", type=float, default=2.0, help="Tick interval (sec)")
+    parser.add_argument("--serial", type=str, default="", help="Optional USB serial port (e.g. /dev/ttyUSB0)")
+    parser.add_argument("--baud", type=int, default=9600, help="Serial baud rate")
+    args = parser.parse_args()
+
+    ser = None
+    if args.serial:
+        try:
+            import serial  # type: ignore
+            ser = serial.Serial(args.serial, args.baud, timeout=0.5)
+            print(f"Connected to {args.serial} @ {args.baud}")
+        except Exception as exc:
+            print(f"Could not open serial port {args.serial}: {exc}")
+
+    counts = [1, 2, 1, 0]
+    distance_cm = 120.0
+    obs_hold_sec = 0.0
+    obs_threshold_cm = 15.0
+    obs_required_sec = 3.0
+
+    active_event = None
+    event_ttl = 0.0
+    scenario = "normal"
+
+    print("Starting Termux simulation... Press Ctrl+C to stop.")
+    time.sleep(1.0)
+
+    try:
+        while True:
+            # Update scenario-driven vehicle counts & distance
+            if scenario == "normal":
+                counts = [random.randint(0, 2) for _ in range(4)]
+                distance_cm = random.uniform(60.0, 180.0)
+            elif scenario == "congestion":
+                counts = [random.randint(6, 9), random.randint(0, 2), random.randint(2, 4), random.randint(0, 2)]
+                distance_cm = random.uniform(50.0, 140.0)
+            elif scenario == "obstruction":
+                counts = [random.randint(1, 3) for _ in range(4)]
+                distance_cm = random.uniform(5.0, 12.0)
+            elif scenario == "mixed":
+                counts = [random.randint(0, 8) for _ in range(4)]
+                distance_cm = random.uniform(25.0, 150.0)
+
+            if distance_cm < obs_threshold_cm:
+                obs_hold_sec += args.interval
+            else:
+                obs_hold_sec = 0.0
+            obs_active = obs_hold_sec >= obs_required_sec
+
+            if active_event:
+                event_ttl -= args.interval
+                if event_ttl <= 0:
+                    active_event = None
+                    send_serial_event(ser, "EVENT:CLEAR")
+
+            state_id, reason = resolve_priority(counts, obs_active, active_event)
+            state_name, actuator = STATES[state_id]
+
+            clear_screen()
+            print("==========================================================")
+            print(" SMART TRAFFIC MONITORING - TERMUX SIMULATOR")
+            print("==========================================================")
+            print(f"Scenario : {scenario.upper():12s} | Ultrasonic: {distance_cm:5.1f} cm (obs_hold={obs_hold_sec:.1f}s)")
+            print(f"Event    : {active_event or 'NONE':12s} | Priority State: {state_name}")
+            print(f"Actuators: {actuator}")
+            print(f"Reason   : {reason}")
+            print("----------------------------------------------------------")
+            for i, c in enumerate(counts, start=1):
+                lvl = classify_density(c)
+                bar = "#" * min(c, 10)
+                print(f"  Road {i}: {c:2d} veh/win  [{lvl:6s}]  {bar}")
+            print("----------------------------------------------------------")
+            print("Commands (type + Enter or press Ctrl+C):")
+            print("  n=normal  c=congestion  o=obstruction  m=mixed")
+            print("  p1=PHONE01 (Event)  p2=PHONE02 (Obstruction)  p3=PHONE03 (Emergency)  clr=clear")
+            print("==========================================================")
+
+            # Non-blocking-ish wait with optional stdin command if available
+            deadline = time.time() + args.interval
+            while time.time() < deadline:
+                if sys.stdin in select_ready():
+                    cmd = sys.stdin.readline().strip().lower()
+                    if cmd == "n":
+                        scenario = "normal"
+                    elif cmd == "c":
+                        scenario = "congestion"
+                    elif cmd == "o":
+                        scenario = "obstruction"
+                    elif cmd == "m":
+                        scenario = "mixed"
+                    elif cmd == "p1":
+                        active_event, event_ttl = "PHONE01", 12.0
+                        send_serial_event(ser, "EVENT:PHONE01")
+                    elif cmd == "p2":
+                        active_event, event_ttl = "PHONE02", 12.0
+                        send_serial_event(ser, "EVENT:PHONE02")
+                    elif cmd == "p3":
+                        active_event, event_ttl = "PHONE03", 12.0
+                        send_serial_event(ser, "EVENT:PHONE03")
+                    elif cmd == "clr":
+                        active_event, event_ttl = None, 0.0
+                        scenario = "normal"
+                        obs_hold_sec = 0.0
+                        send_serial_event(ser, "EVENT:CLEAR")
+                    break
+                time.sleep(0.1)
+
+    except KeyboardInterrupt:
+        print("\nSimulation stopped.")
+    finally:
+        if ser is not None:
+            ser.close()
+
+
+def select_ready():
+    import select
+    try:
+        r, _, _ = select.select([sys.stdin], [], [], 0.0)
+        return r
+    except Exception:
+        return []
+
+
+if __name__ == "__main__":
+    main()
